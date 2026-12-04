@@ -1,0 +1,5 @@
+Second build, pip step:
+22:#6 [2/4] RUN pip install numpy scipy
+23-#6 CACHED
+Lines marked CACHED:
+1
