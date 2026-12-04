@@ -1,49 +1,119 @@
-"""Ground truth for the flare-report task.
+name: flare-groundtruth
 
-Runs every meter with whatever SciPy is installed, prints a JSON line, and
-appends a Markdown row to $GITHUB_STEP_SUMMARY when it runs in GitHub Actions.
-"""
-import json, os, platform, sys
+on:
+  workflow_dispatch:
 
-import numpy as np
-import scipy
-from scipy.integrate import simpson
+permissions:
+  contents: write
 
-METERS = {  # name: (P kPa abs, T degC, hourly readings, thousand m3/h at line conditions)
-    "A": (152, 38, [15, 13, 15, 24, 30, 22, 12, 11, 11, 10, 10, 10, 11, 11, 11, 12, 12, 12, 14, 14, 15, 14, 15, 15]),
-    "B": (214, 46, [11, 9, 9, 9, 11, 9, 11, 10, 12, 12, 15, 15, 15, 15, 15, 14, 15, 13, 12, 13, 13, 20, 34, 35]),
-    "C": (131, 29, [16, 26, 19, 12, 13, 13, 14, 15, 16, 18, 24, 28, 24, 15, 14, 12, 12, 10, 11, 10, 9, 9, 9, 12]),
-    "D": (118, 22, [14, 13, 13, 12, 12, 13, 14, 16, 19, 17, 15, 14, 13, 13, 14, 15, 16, 15, 14, 13, 13, 12, 12, 13, 14]),
-    "E": (176, 41, [8, 9, 8, 10, 9, 11, 12, 11, 10, 9, 9, 10, 11, 12, 12, 11, 10, 10, 9, 9, 8, 8, 9, 9]),
-    "F": (109, 17, [21, 20, 22, 21, 23, 22, 24, 23, 22, 21, 20, 21, 22, 23, 22, 21, 20, 20, 21, 22, 21, 20, 21]),
-}
+jobs:
+  run:
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: fresh-py3.8,  image: "python:3.8-slim",  install: "pip install numpy scipy" }
+          - { label: fresh-py3.9,  image: "python:3.9-slim",  install: "pip install numpy scipy" }
+          - { label: fresh-py3.11, image: "python:3.11-slim", install: "pip install numpy scipy" }
+          - { label: fresh-py3.12, image: "python:3.12-slim", install: "pip install numpy scipy" }
+          - { label: may2023-py3.11, image: "python:3.11-slim", install: "pip install uv && uv pip install --system --exclude-newer 2023-05-10T00:00:00Z numpy scipy" }
+          - { label: may2023-py3.9,  image: "python:3.9-slim",  install: "pip install uv && uv pip install --system --exclude-newer 2023-05-10T00:00:00Z numpy scipy" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: ${{ matrix.install }}
+      - name: Compute totals
+        run: python flare_groundtruth.py ${{ matrix.label }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.label }}
+          path: result-${{ matrix.label }}.json
 
+  pip-no-upgrade-demo:
+    runs-on: ubuntu-latest
+    container: python:3.11-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Old virtualenv, then plain pip install
+        run: |
+          python -m venv /tmp/venvB
+          /tmp/venvB/bin/pip install uv
+          /tmp/venvB/bin/uv pip install --python /tmp/venvB/bin/python --exclude-newer 2023-05-10T00:00:00Z numpy scipy
+          echo "Before:" > pip-demo.txt
+          /tmp/venvB/bin/python -c "import scipy; print('scipy', scipy.__version__)" >> pip-demo.txt
+          echo "pip install numpy scipy (no --upgrade):" >> pip-demo.txt
+          /tmp/venvB/bin/pip install numpy scipy >> pip-demo.txt 2>&1
+          echo "After:" >> pip-demo.txt
+          /tmp/venvB/bin/python -c "import scipy; print('scipy', scipy.__version__)" >> pip-demo.txt
+          /tmp/venvB/bin/python flare_groundtruth.py stale-venv-B-after-pip-install >> pip-demo.txt
+          cat pip-demo.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pip-no-upgrade-demo
+          path: pip-demo.txt
 
-def main():
-    label = sys.argv[1] if len(sys.argv) > 1 else "local"
-    totals = {}
-    for name, (p, t, q) in METERS.items():
-        q_std = np.asarray(q, float) * (p / 101.325) * (288.15 / (t + 273.15))
-        totals[name] = float(simpson(q_std, dx=1.0))
-    result = {
-        "label": label,
-        "python": platform.python_version(),
-        "scipy": scipy.__version__,
-        "numpy": np.__version__,
-        "totals": {k: round(v, 6) for k, v in totals.items()},
-        "plant_total": round(sum(totals.values()), 6),
-    }
-    print(json.dumps(result))
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a") as fh:
-            fh.write("| label | Python | SciPy | " + " | ".join(METERS) + " | plant |\n")
-            fh.write("|" + "---|" * (len(METERS) + 4) + "\n")
-            cells = [label, result["python"], result["scipy"]] + [f"{totals[k]:.3f}" for k in METERS]
-            fh.write("| " + " | ".join(cells) + f" | {result['plant_total']:.3f} |\n")
-    with open(f"result-{label}.json", "w") as fh:
-        json.dump(result, fh, indent=1)
+  docker-cache-demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: First build
+        run: |
+          printf 'FROM python:3.11-slim\nRUN pip install numpy scipy\nCOPY flare_groundtruth.py /app/flare_groundtruth.py\nWORKDIR /app\n' > Dockerfile
+          docker build --progress=plain -t flare-demo . 2>&1 | tee build1.log
+      - name: Edit the script and rebuild without flags
+        run: |
+          echo "# logging tweak" >> flare_groundtruth.py
+          docker build --progress=plain -t flare-demo . 2>&1 | tee build2.log
+          echo "Second build, pip step:" > cache-demo.txt
+          grep -n -A1 "RUN pip install numpy scipy" build2.log >> cache-demo.txt || true
+          echo "Lines marked CACHED:" >> cache-demo.txt
+          grep -c "CACHED" build2.log >> cache-demo.txt || true
+          cat cache-demo.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-cache-demo
+          path: |
+            build1.log
+            build2.log
+            cache-demo.txt
 
-
-if __name__ == "__main__":
-    main()
+  summary:
+    needs: [run, pip-no-upgrade-demo, docker-cache-demo]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: Write SUMMARY.md
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          rows = [json.load(open(p)) for p in sorted(glob.glob("results/result-*/*.json"))]
+          meters = "ABCDEF"
+          out = ["# Flare ground truth", "",
+                 "| run | Python | SciPy | NumPy | " + " | ".join(meters) + " | plant |",
+                 "|" + "---|" * (len(meters) + 5)]
+          for r in rows:
+              cells = [r["label"], r["python"], r["scipy"], r["numpy"]] + [f'{r["totals"][m]:.3f}' for m in meters]
+              out.append("| " + " | ".join(cells) + f' | {r["plant_total"]:.3f} |')
+          out += ["", "## Docker cache demo (second build, no flags)", "", "```"]
+          out += open("results/docker-cache-demo/cache-demo.txt").read().splitlines()
+          out += ["```", ""]
+          out += ["", "## pip no-upgrade demo (existing virtualenv)", "", "```"]
+          out += open("results/pip-no-upgrade-demo/pip-demo.txt").read().splitlines()
+          out += ["```", ""]
+          open("SUMMARY.md", "w").write("\n".join(out))
+          print("\n".join(out))
+          PY
+      - name: Commit SUMMARY.md and logs
+        run: |
+          mkdir -p evidence && cp -r results/* evidence/
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add SUMMARY.md evidence
+          git commit -m "Ground-truth results" || echo "nothing to commit"
+          git push
